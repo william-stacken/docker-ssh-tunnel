@@ -43,3 +43,23 @@ kill "$TUNNEL_PID"
 wait "$TUNNEL_PID" 2>/dev/null
 
 assert_equal "$REPLY" "Hands-off-my-beloved-little-brother Punch!"
+
+# Retries a command for a few seconds, the client containers need time to (re)connect
+retry() {
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if OUTPUT=$("$@" 2>/dev/null) && [ -n "$OUTPUT" ]; then
+            echo "$OUTPUT"
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# Local forwarding client should work
+REPLY=$(retry socat - TCP:localhost:5556)
+assert_equal "$REPLY" "Who-the-hell-do-you-think-I-am Kick!"
+
+# Remote forwarding client should work
+REPLY=$(retry socat - TCP:localhost:4445)
+assert_equal "$REPLY" "Who-the-hell-do-you-think-I-am Kick!"

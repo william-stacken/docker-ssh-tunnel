@@ -6,5 +6,19 @@ KEY_PATH="$SCRIPTDIR/keys"
 mkdir -p "$KEY_PATH"
 ssh-keygen -q -t ed25519 -C only-used-for-testing -N "" -f "$KEY_PATH/id_ed25519"
 
+# Pre-generate the host keys of the servers that the tunnel clients connect to,
+# so that the clients can be given their public host keys up front
+host_key() {
+    mkdir -p "$SCRIPTDIR/etc/$1"
+    ssh-keygen -q -t ed25519 -N "" -f "$SCRIPTDIR/etc/$1/ssh_host_ed25519_key"
+    cat "$SCRIPTDIR/etc/$1/ssh_host_ed25519_key.pub"
+}
+
 PUB_KEY=$(cat "$KEY_PATH/id_ed25519.pub")
-echo "TUNNEL_PUBLIC_KEY=$PUB_KEY" > "$SCRIPTDIR/.env"
+PRIV_KEY=$(cat "$KEY_PATH/id_ed25519")
+{
+    echo "CLIENT_PUBLIC_KEY=$PUB_KEY"
+    echo "CLIENT_PRIVATE_KEY=\"$PRIV_KEY\""
+    echo "SERVER_HOST_KEY_LOCAL=$(host_key local)"
+    echo "SERVER_HOST_KEY_REMOTE=$(host_key remote-server)"
+} > "$SCRIPTDIR/.env"
