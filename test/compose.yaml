@@ -10,11 +10,33 @@ services:
       TUNNEL_DIRECTION: local
       TUNNEL_USER: tunneluser
       TUNNEL_ENDPOINT: private-server:4444
-      TUNNEL_PUBLIC_KEY: ${TUNNEL_PUBLIC_KEY}
+      TUNNEL_PEER_PUBLIC_KEY: ${CLIENT_PUBLIC_KEY}
     volumes:
       - ./etc/local:/etc/ssh
     ports:
       - "2222:22"
+    command: ["-e"]
+
+  # Local port forwarding client, connects to ssh-tunnel-local and exposes
+  # private-server:4444 on port 5556 of the host
+  ssh-tunnel-local-client:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    restart: on-failure
+    depends_on:
+      - ssh-tunnel-local
+    environment:
+      TUNNEL_MODE: client
+      TUNNEL_DIRECTION: local
+      TUNNEL_USER: tunneluser
+      TUNNEL_HOST: ssh-tunnel-local
+      TUNNEL_ENDPOINT: 0.0.0.0:5555
+      TUNNEL_PEER_ENDPOINT: private-server:4444
+      TUNNEL_PRIVATE_KEY: ${CLIENT_PRIVATE_KEY}
+      TUNNEL_PEER_PUBLIC_KEY: ${SERVER_HOST_KEY_LOCAL}
+    ports:
+      - "5556:5555"
 
   private-server:
     image: alpine/socat
@@ -35,11 +57,50 @@ services:
       TUNNEL_DIRECTION: remote
       TUNNEL_USER: tunneluser
       TUNNEL_ENDPOINT: 0.0.0.0:4444
-      TUNNEL_PUBLIC_KEY: ${TUNNEL_PUBLIC_KEY}
+      # Deprecated name of TUNNEL_PEER_PUBLIC_KEY, kept to test backwards compatibility
+      TUNNEL_PUBLIC_KEY: ${CLIENT_PUBLIC_KEY}
     volumes:
       - ./etc/remote:/etc/ssh
     ports:
       - "2223:22"
+    command: ["-e"]
+
+  # Remote forwarding client test. ssh-tunnel-remote-client exposes private-server:4444
+  # on port 4444 of ssh-tunnel-remote-server, which is published on port 4445 of the host
+  ssh-tunnel-remote-server:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    environment:
+      TUNNEL_DIRECTION: remote
+      TUNNEL_USER: tunneluser
+      TUNNEL_ENDPOINT: 0.0.0.0:4444
+      TUNNEL_PEER_PUBLIC_KEY: ${CLIENT_PUBLIC_KEY}
+    volumes:
+      - ./etc/remote-server:/etc/ssh
+    ports:
+      - "4445:4444"
+    command: ["-e"]
+
+  ssh-tunnel-remote-client:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    restart: on-failure
+    depends_on:
+      - ssh-tunnel-remote-server
+      - private-server
+    environment:
+      TUNNEL_MODE: client
+      TUNNEL_DIRECTION: remote
+      TUNNEL_USER: tunneluser
+      TUNNEL_HOST: ssh-tunnel-remote-server
+      TUNNEL_ENDPOINT: private-server:4444
+      TUNNEL_PEER_ENDPOINT: 0.0.0.0:4444
+      TUNNEL_PRIVATE_KEY_FILE: /run/secrets/tunnel_key
+      TUNNEL_PEER_PUBLIC_KEY: ${SERVER_HOST_KEY_REMOTE}
+    secrets:
+      - tunnel_key
 
   private-client:
     image: alpine/socat
@@ -55,3 +116,7 @@ services:
           echo "Hands-off-my-beloved-little-brother Punch!" | socat - TCP:ssh-tunnel-remote:4444 2>/dev/null || true
           sleep 2
         done
+
+secrets:
+  tunnel_key:
+    file: ./keys/id_ed25519

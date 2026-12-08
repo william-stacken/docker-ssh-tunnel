@@ -1,41 +1,129 @@
 #!/bin/sh -ue
 
-AUTHKEY_POLICY_NAME=""
-if [ "$TUNNEL_DIRECTION" = "local" ]; then
-    echo "GatewayPorts no" > /etc/ssh/sshd_config
-    AUTHKEY_POLICY_NAME="permitopen"
-elif [ "$TUNNEL_DIRECTION" = "remote" ]; then
-    echo "GatewayPorts clientspecified" > /etc/ssh/sshd_config
-    AUTHKEY_POLICY_NAME="permitlisten"
-else
-    echo "Invalid tunnel direction: '$TUNNEL_DIRECTION'"
+TUNNEL_MODE="${TUNNEL_MODE:-server}"
+TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-}"
+
+die() {
+    echo "$1" >&2
     exit 1
-fi
+}
 
-echo "AllowTcpForwarding $TUNNEL_DIRECTION" >> /etc/ssh/sshd_config
-echo "PasswordAuthentication no" >> /etc/ssh/sshd_config
-echo "X11Forwarding no" >> /etc/ssh/sshd_config
-echo "AuthorizedKeysFile .ssh/authorized_keys" >> /etc/ssh/sshd_config
+require() {
+    eval "_value=\"\${$1:-}\""
+    [ -n "$_value" ] || die "$1 must be set"
+}
 
-if id "$TUNNEL_USER" >/dev/null 2>&1; then
-    # Delete the user in case the container restarted, for idempotency
-    deluser --remove-home  "$TUNNEL_USER" 2>/dev/null
-fi
+run_server() {
+    # TUNNEL_PUBLIC_KEY is the deprecated name of TUNNEL_PEER_PUBLIC_KEY in server mode
+    TUNNEL_PEER_PUBLIC_KEY="${TUNNEL_PEER_PUBLIC_KEY:-${TUNNEL_PUBLIC_KEY:-}}"
 
-adduser "$TUNNEL_USER" -s /bin/false -h "/home/$TUNNEL_USER" -D
-# Passwordless users cannot be logged into even with public key authentication.
-# But this can appearently be bypassed by adding an asterisk to /etc/passwd
-sed -i "s/$TUNNEL_USER:!:/$TUNNEL_USER:*:/" /etc/shadow
+    require TUNNEL_USER
+    require TUNNEL_ENDPOINT
+    require TUNNEL_PEER_PUBLIC_KEY
 
-mkdir -p "/home/$TUNNEL_USER/.ssh"
-echo "restrict,port-forwarding,$AUTHKEY_POLICY_NAME=\"$TUNNEL_ENDPOINT\" $TUNNEL_PUBLIC_KEY" \
-    > "/home/$TUNNEL_USER/.ssh/authorized_keys"
+    AUTHKEY_POLICY_NAME=""
+    if [ "$TUNNEL_DIRECTION" = "local" ]; then
+        echo "GatewayPorts no" > /etc/ssh/sshd_config
+        AUTHKEY_POLICY_NAME="permitopen"
+    else
+        echo "GatewayPorts clientspecified" > /etc/ssh/sshd_config
+        AUTHKEY_POLICY_NAME="permitlisten"
+    fi
 
-chown -R "$TUNNEL_USER:$TUNNEL_USER" "/home/$TUNNEL_USER/.ssh"
-chmod 700 "/home/$TUNNEL_USER/.ssh"
-chmod 600 "/home/$TUNNEL_USER/.ssh/authorized_keys"
+    echo "AllowTcpForwarding $TUNNEL_DIRECTION" >> /etc/ssh/sshd_config
+    echo "PasswordAuthentication no" >> /etc/ssh/sshd_config
+    echo "X11Forwarding no" >> /etc/ssh/sshd_config
+    echo "AuthorizedKeysFile .ssh/authorized_keys" >> /etc/ssh/sshd_config
 
-# Generate host keys if they don't exist
-ssh-keygen -A
+    if id "$TUNNEL_USER" >/dev/null 2>&1; then
+        # Delete the user in case the container restarted, for idempotency
+        deluser --remove-home  "$TUNNEL_USER" 2>/dev/null
+    fi
 
-exec /usr/sbin/sshd -D "$@"
+    adduser "$TUNNEL_USER" -s /bin/false -h "/home/$TUNNEL_USER" -D
+    # Passwordless users cannot be logged into even with public key authentication.
+    # But this can appearently be bypassed by adding an asterisk to /etc/passwd
+    sed -i "s/$TUNNEL_USER:!:/$TUNNEL_USER:*:/" /etc/shadow
+
+    mkdir -p "/home/$TUNNEL_USER/.ssh"
+    echo "restrict,port-forwarding,$AUTHKEY_POLICY_NAME=\"$TUNNEL_ENDPOINT\" $TUNNEL_PEER_PUBLIC_KEY" \
+        > "/home/$TUNNEL_USER/.ssh/authorized_keys"
+
+    chown -R "$TUNNEL_USER:$TUNNEL_USER" "/home/$TUNNEL_USER/.ssh"
+    chmod 700 "/home/$TUNNEL_USER/.ssh"
+    chmod 600 "/home/$TUNNEL_USER/.ssh/authorized_keys"
+
+    # Generate host keys if they don't exist
+    ssh-keygen -A
+
+    exec /usr/sbin/sshd -D "$@"
+}
+
+run_client() {
+    require TUNNEL_USER
+    require TUNNEL_HOST
+    require TUNNEL_ENDPOINT
+    require TUNNEL_PEER_ENDPOINT
+    require TUNNEL_PEER_PUBLIC_KEY
+
+    CLIENT_DIR=/run/ssh-tunnel
+    rm -rf "$CLIENT_DIR"
+    mkdir -p -m 700 "$CLIENT_DIR"
+
+    # Keep the private key readable only by the ssh process
+    (
+        umask 077
+        if [ -n "${TUNNEL_PRIVATE_KEY_FILE:-}" ]; then
+            cp "$TUNNEL_PRIVATE_KEY_FILE" "$CLIENT_DIR/id"
+        elif [ -n "${TUNNEL_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$TUNNEL_PRIVATE_KEY" > "$CLIENT_DIR/id"
+        else
+            die "TUNNEL_PRIVATE_KEY or TUNNEL_PRIVATE_KEY_FILE must be set"
+        fi
+    )
+
+    # Build the known_hosts entry from the server's public host key, the comment is dropped
+    TUNNEL_PORT="${TUNNEL_PORT:-22}"
+    KNOWN_HOST="$TUNNEL_HOST"
+    if [ "$TUNNEL_PORT" != "22" ]; then
+        KNOWN_HOST="[$TUNNEL_HOST]:$TUNNEL_PORT"
+    fi
+    echo "$KNOWN_HOST $(echo "$TUNNEL_PEER_PUBLIC_KEY" | cut -d ' ' -f 1,2)" \
+        > "$CLIENT_DIR/known_hosts"
+    ssh-keygen -l -f "$CLIENT_DIR/known_hosts" >/dev/null 2>&1 ||
+        die "TUNNEL_PEER_PUBLIC_KEY is not a valid public key"
+
+    if [ "$TUNNEL_DIRECTION" = "local" ]; then
+        FORWARD="-L $TUNNEL_ENDPOINT:$TUNNEL_PEER_ENDPOINT"
+    else
+        FORWARD="-R $TUNNEL_PEER_ENDPOINT:$TUNNEL_ENDPOINT"
+    fi
+
+    # The container exits when the connection is lost, use a restart policy to reconnect.
+    # Host keys are never trusted on first use, they must be given in TUNNEL_PEER_PUBLIC_KEY.
+    # shellcheck disable=SC2086
+    exec ssh -N $FORWARD \
+        -p "${TUNNEL_PORT:-22}" \
+        -i "$CLIENT_DIR/id" \
+        -o IdentitiesOnly=yes \
+        -o BatchMode=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$CLIENT_DIR/known_hosts" \
+        -o GlobalKnownHostsFile=/dev/null \
+        -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=15 \
+        -o ServerAliveCountMax=3 \
+        "$@" \
+        "$TUNNEL_USER@$TUNNEL_HOST"
+}
+
+case "$TUNNEL_DIRECTION" in
+    local|remote) ;;
+    *) die "Invalid tunnel direction: '$TUNNEL_DIRECTION'" ;;
+esac
+
+case "$TUNNEL_MODE" in
+    server) run_server "$@" ;;
+    client) run_client "$@" ;;
+    *) die "Invalid tunnel mode: '$TUNNEL_MODE'" ;;
+esac
