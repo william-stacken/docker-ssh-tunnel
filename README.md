@@ -33,6 +33,7 @@ services:
       - my-ssh-config:/etc/ssh
     ports:
       - "127.0.0.1:2222:22"
+    command: ["-e"] # Recommended, see Logging below
 ```
 The client sets up local port forwarding using this command:
 ```sh
@@ -50,6 +51,22 @@ Where `$TUNNEL_ENDPOINT` is the wildcard IP and port that should be opened on th
 `$TUNNEL_HOST` and `www.mysite.internal:80` is the private service the client wishes to
 expose. After setting up the tunnel, `www.mysite.internal:80` can be reached by connecting
 to `$TUNNEL_ENDPOINT` on `$TUNNEL_HOST`.
+
+## Logging
+Any arguments passed as the container command are forwarded to `sshd`. By default `sshd`
+logs to syslog, which is not available in the container, so login attempts are discarded.
+It is recommended to pass `-e` so that `sshd` logs to stderr instead, which makes
+connections, accepted logins and failed login attempts visible in `docker logs`:
+```yml
+    command: ["-e"]
+```
+To also log the fingerprint of the key used for each login, increase the log level:
+```yml
+    command: ["-e", "-o", "LogLevel=VERBOSE"]
+```
+If the tunnel is exposed to the internet, expect noise from scanners and consider
+configuring log rotation for the container (for example `max-size` and `max-file` with the
+`json-file` logging driver). Note that the logs contain client IP addresses.
 
 ## Demo
 
